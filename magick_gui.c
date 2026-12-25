@@ -209,18 +209,36 @@ static void on_move_png_up(GtkButton *btn, gpointer user_data) {
     AppWidgets *app = user_data;
     GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_png));
     GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
-    GtkTreeIter iter;
+    GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
+    if (!rows) return;
 
-    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
+    GList *new_sels = NULL;
 
-    GtkTreePath *path = gtk_tree_model_get_path(model, &iter);
-    if (gtk_tree_path_prev(path)) {
-        GtkTreeIter prev;
-        if (gtk_tree_model_get_iter(model, &prev, path)) {
-            gtk_list_store_move_before(app->png_store, &iter, &prev);
+    for (GList *l = rows; l != NULL; l = l->next) {
+        GtkTreePath *path = (GtkTreePath *)l->data;
+        GtkTreeIter iter;
+        if (!gtk_tree_model_get_iter(model, &iter, path)) continue;
+
+        GtkTreePath *prev_path = gtk_tree_path_copy(path);
+        if (gtk_tree_path_prev(prev_path)) {
+            GtkTreeIter prev_iter;
+            if (gtk_tree_model_get_iter(model, &prev_iter, prev_path)) {
+                gtk_list_store_move_before(app->png_store, &iter, &prev_iter);
+                new_sels = g_list_append(new_sels, prev_path);
+                continue;
+            }
         }
+        gtk_tree_path_free(prev_path);
+        new_sels = g_list_append(new_sels, gtk_tree_path_copy(path));
     }
-    gtk_tree_path_free(path);
+
+    gtk_tree_selection_unselect_all(sel);
+    for (GList *l = new_sels; l != NULL; l = l->next) {
+        gtk_tree_selection_select_path(sel, (GtkTreePath *)l->data);
+    }
+
+    g_list_free_full(new_sels, (GDestroyNotify)gtk_tree_path_free);
+    g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
 }
 
 static void on_move_png_down(GtkButton *btn, gpointer user_data) {
@@ -228,14 +246,37 @@ static void on_move_png_down(GtkButton *btn, gpointer user_data) {
     AppWidgets *app = user_data;
     GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_png));
     GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
-    GtkTreeIter iter;
+    GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
+    if (!rows) return;
 
-    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
+    /* Proses dari bawah ke atas agar indeks tidak bergeser */
+    GList *rev = g_list_reverse(g_list_copy(rows));
+    GList *new_sels = NULL;
 
-    GtkTreeIter next = iter;
-    if (gtk_tree_model_iter_next(model, &next)) {
-        gtk_list_store_swap(app->png_store, &iter, &next);
+    for (GList *l = rev; l != NULL; l = l->next) {
+        GtkTreePath *path = (GtkTreePath *)l->data;
+        GtkTreeIter iter;
+        if (!gtk_tree_model_get_iter(model, &iter, path)) continue;
+
+        GtkTreeIter next_iter = iter;
+        if (gtk_tree_model_iter_next(model, &next_iter)) {
+            gtk_list_store_move_after(app->png_store, &iter, &next_iter);
+            GtkTreePath *next_path = gtk_tree_path_copy(path);
+            gtk_tree_path_next(next_path);
+            new_sels = g_list_append(new_sels, next_path);
+        } else {
+            new_sels = g_list_append(new_sels, gtk_tree_path_copy(path));
+        }
     }
+
+    gtk_tree_selection_unselect_all(sel);
+    for (GList *l = new_sels; l != NULL; l = l->next) {
+        gtk_tree_selection_select_path(sel, (GtkTreePath *)l->data);
+    }
+
+    g_list_free_full(new_sels, (GDestroyNotify)gtk_tree_path_free);
+    g_list_free(rev);
+    g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
 }
 
 static void on_remove_selected_png(GtkButton *btn, gpointer user_data) {
