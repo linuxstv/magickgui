@@ -13,7 +13,8 @@
 #endif
 
 enum {
-    COL_BASENAME = 0,
+    COL_PAGE = 0,
+    COL_BASENAME,
     COL_FULLPATH,
     NUM_COLS
 };
@@ -29,6 +30,7 @@ typedef struct {
     GtkWidget *box_png_list;
     GtkListStore *png_store;
     GtkWidget *tree_png;
+    gboolean updating_numbers;
 
     GtkWidget *entry_output;
     GtkWidget *spin_density;
@@ -77,6 +79,38 @@ static void append_log(GtkTextView *tv, const char *msg) {
     GtkTextMark *mark = gtk_text_buffer_create_mark(buf, NULL, &end, FALSE);
     gtk_text_view_scroll_mark_onscreen(tv, mark);
     gtk_text_buffer_delete_mark(buf, mark);
+}
+
+static void renumber_png_store(AppWidgets *app) {
+    if (!app->png_store || app->updating_numbers) return;
+
+    app->updating_numbers = TRUE;
+    GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+    int page = 1;
+
+    while (valid) {
+        gtk_list_store_set(app->png_store, &iter, COL_PAGE, page, -1);
+        page++;
+        valid = gtk_tree_model_iter_next(model, &iter);
+    }
+    app->updating_numbers = FALSE;
+}
+
+static void on_png_store_row_inserted(GtkTreeModel *model, GtkTreePath *path,
+                                      GtkTreeIter *iter, gpointer user_data) {
+    (void)model;
+    (void)path;
+    (void)iter;
+    renumber_png_store((AppWidgets *)user_data);
+}
+
+static void on_png_store_row_deleted(GtkTreeModel *model, GtkTreePath *path,
+                                     gpointer user_data) {
+    (void)model;
+    (void)path;
+    renumber_png_store((AppWidgets *)user_data);
 }
 
 static gboolean is_pdf_to_png_mode(AppWidgets *app) {
@@ -171,6 +205,7 @@ static void on_add_pngs(GtkButton *btn, gpointer user_data) {
         GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
         files = g_slist_sort(files, cmp_gslist_natural);
 
+        app->updating_numbers = TRUE;
         int added = 0;
         for (GSList *l = files; l != NULL; l = l->next) {
             const char *path = (const char *)l->data;
@@ -179,6 +214,7 @@ static void on_add_pngs(GtkButton *btn, gpointer user_data) {
                 GtkTreeIter iter;
                 gtk_list_store_append(app->png_store, &iter);
                 gtk_list_store_set(app->png_store, &iter,
+                                   COL_PAGE, 0,
                                    COL_BASENAME, base,
                                    COL_FULLPATH, path,
                                    -1);
@@ -186,6 +222,8 @@ static void on_add_pngs(GtkButton *btn, gpointer user_data) {
                 added++;
             }
         }
+        app->updating_numbers = FALSE;
+        renumber_png_store(app);
 
         const char *cur_out = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
         if (files && (!cur_out || !*cur_out || g_str_has_suffix(cur_out, ".png"))) {
@@ -212,6 +250,7 @@ static void on_move_png_up(GtkButton *btn, gpointer user_data) {
     GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
     if (!rows) return;
 
+    app->updating_numbers = TRUE;
     GList *new_sels = NULL;
 
     for (GList *l = rows; l != NULL; l = l->next) {
@@ -237,6 +276,9 @@ static void on_move_png_up(GtkButton *btn, gpointer user_data) {
         gtk_tree_selection_select_path(sel, (GtkTreePath *)l->data);
     }
 
+    app->updating_numbers = FALSE;
+    renumber_png_store(app);
+
     g_list_free_full(new_sels, (GDestroyNotify)gtk_tree_path_free);
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
 }
@@ -249,7 +291,7 @@ static void on_move_png_down(GtkButton *btn, gpointer user_data) {
     GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
     if (!rows) return;
 
-    /* Proses dari bawah ke atas agar indeks tidak bergeser */
+    app->updating_numbers = TRUE;
     GList *rev = g_list_reverse(g_list_copy(rows));
     GList *new_sels = NULL;
 
@@ -274,6 +316,9 @@ static void on_move_png_down(GtkButton *btn, gpointer user_data) {
         gtk_tree_selection_select_path(sel, (GtkTreePath *)l->data);
     }
 
+    app->updating_numbers = FALSE;
+    renumber_png_store(app);
+
     g_list_free_full(new_sels, (GDestroyNotify)gtk_tree_path_free);
     g_list_free(rev);
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
@@ -287,13 +332,13 @@ static void on_remove_selected_png(GtkButton *btn, gpointer user_data) {
     GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
     if (!rows) return;
 
-    /* Hapus dari belakang agar GtkTreeRowReference tetap valid */
     GList *refs = NULL;
     for (GList *l = rows; l != NULL; l = l->next) {
         GtkTreeRowReference *ref = gtk_tree_row_reference_new(model, (GtkTreePath *)l->data);
         refs = g_list_append(refs, ref);
     }
 
+    app->updating_numbers = TRUE;
     for (GList *l = refs; l != NULL; l = l->next) {
         GtkTreeRowReference *ref = (GtkTreeRowReference *)l->data;
         GtkTreePath *path = gtk_tree_row_reference_get_path(ref);
@@ -306,6 +351,8 @@ static void on_remove_selected_png(GtkButton *btn, gpointer user_data) {
         }
         gtk_tree_row_reference_free(ref);
     }
+    app->updating_numbers = FALSE;
+    renumber_png_store(app);
 
     g_list_free(refs);
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
@@ -339,7 +386,6 @@ static void on_sort_png_list(GtkButton *btn, gpointer user_data) {
         return;
     }
 
-    /* Bubble/insertion sederhana di array kecil untuk natural sort */
     for (guint i = 0; i < items->len; i++) {
         for (guint j = i + 1; j < items->len; j++) {
             const char *a = g_ptr_array_index(items, i);
@@ -352,6 +398,7 @@ static void on_sort_png_list(GtkButton *btn, gpointer user_data) {
         }
     }
 
+    app->updating_numbers = TRUE;
     gtk_list_store_clear(app->png_store);
     for (guint i = 0; i < items->len; i++) {
         const char *path = g_ptr_array_index(items, i);
@@ -359,11 +406,14 @@ static void on_sort_png_list(GtkButton *btn, gpointer user_data) {
         GtkTreeIter new_iter;
         gtk_list_store_append(app->png_store, &new_iter);
         gtk_list_store_set(app->png_store, &new_iter,
+                           COL_PAGE, (int)(i + 1),
                            COL_BASENAME, base,
                            COL_FULLPATH, path,
                            -1);
         g_free(base);
     }
+    app->updating_numbers = FALSE;
+
     g_ptr_array_free(items, TRUE);
     append_log(GTK_TEXT_VIEW(app->text_log), "[INFO] Daftar PNG diurutkan secara alami.");
 }
@@ -617,7 +667,7 @@ int main(int argc, char *argv[]) {
     AppWidgets app = {0};
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "Magick GUI (PDF <-> Multi-PNG)");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 760, 540);
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 780, 560);
     gtk_container_set_border_width(GTK_CONTAINER(app.window), 12);
     g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
@@ -647,11 +697,20 @@ int main(int argc, char *argv[]) {
 
     /* Daftar Multi-PNG */
     app.box_png_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    app.png_store = gtk_list_store_new(NUM_COLS, G_TYPE_STRING, G_TYPE_STRING);
+    app.png_store = gtk_list_store_new(NUM_COLS, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING);
+    g_signal_connect(app.png_store, "row-inserted", G_CALLBACK(on_png_store_row_inserted), &app);
+    g_signal_connect(app.png_store, "row-deleted", G_CALLBACK(on_png_store_row_deleted), &app);
+
     app.tree_png = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app.png_store));
+    gtk_tree_view_set_reorderable(GTK_TREE_VIEW(app.tree_png), TRUE);
 
     GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.tree_png));
     gtk_tree_selection_set_mode(sel, GTK_SELECTION_MULTIPLE);
+
+    GtkCellRenderer *r_page = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *col_page = gtk_tree_view_column_new_with_attributes("#", r_page, "text", COL_PAGE, NULL);
+    gtk_tree_view_column_set_min_width(col_page, 48);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(app.tree_png), col_page);
 
     GtkCellRenderer *r_base = gtk_cell_renderer_text_new();
     GtkTreeViewColumn *col_base = gtk_tree_view_column_new_with_attributes("File", r_base, "text", COL_BASENAME, NULL);
