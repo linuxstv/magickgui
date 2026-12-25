@@ -13,7 +13,7 @@
 #endif
 
 enum {
-    COL_PAGE = 0,
+    COL_INDEX = 0,
     COL_BASENAME,
     COL_FULLPATH,
     NUM_COLS
@@ -24,26 +24,38 @@ enum {
     TARGET_URI_LIST
 };
 
+typedef struct AppWidgets AppWidgets;
+
 typedef struct {
+    AppWidgets *app;
+    const char *ext_lower;        /* ".png" atau ".pdf" */
+    gboolean switch_to_mode_on_drop;
+    gboolean target_pdf_mode;
+    GtkWidget *container;
+    GtkListStore *store;
+    GtkWidget *tree;
+    gboolean updating_numbers;
+} FileListWidget;
+
+typedef struct {
+    FileListWidget *list;
+} IdleRenumberCtx;
+
+struct AppWidgets {
     GtkWidget *window;
     GtkWidget *rb_pdf_to_png;
     GtkWidget *rb_png_to_pdf;
 
-    GtkWidget *box_pdf_input;
-    GtkWidget *entry_pdf_input;
-
-    GtkWidget *box_png_list;
-    GtkListStore *png_store;
-    GtkWidget *tree_png;
-    gboolean updating_numbers;
+    FileListWidget pdf_list;
+    FileListWidget png_list;
 
     GtkWidget *entry_output;
     GtkWidget *spin_density;
     GtkWidget *spin_quality;
     GtkWidget *text_log;
-} AppWidgets;
+};
 
-/* Natural sort untuk urutan halaman seperti hal-1, hal-2, hal-10 */
+/* Natural sort untuk urutan halaman/dokumen seperti hal-1, hal-2, hal-10 */
 static int natural_strcmp(const char *a, const char *b) {
     while (*a && *b) {
         if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
@@ -74,10 +86,10 @@ static gint cmp_gslist_natural(gconstpointer a, gconstpointer b) {
     return natural_strcmp((const char *)a, (const char *)b);
 }
 
-static gboolean has_png_extension(const char *path) {
-    if (!path) return FALSE;
+static gboolean has_extension(const char *path, const char *ext_lower) {
+    if (!path || !ext_lower) return FALSE;
     gchar *lower = g_ascii_strdown(path, -1);
-    gboolean ok = g_str_has_suffix(lower, ".png");
+    gboolean ok = g_str_has_suffix(lower, ext_lower);
     g_free(lower);
     return ok;
 }
@@ -94,62 +106,61 @@ static void append_log(GtkTextView *tv, const char *msg) {
     gtk_text_buffer_delete_mark(buf, mark);
 }
 
-static void renumber_png_store(AppWidgets *app) {
-    if (!app || !app->png_store || app->updating_numbers) return;
-
-    app->updating_numbers = TRUE;
-    GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
-    GtkTreeIter iter;
-    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
-    int page = 1;
-
-    while (valid) {
-        gtk_list_store_set(app->png_store, &iter, COL_PAGE, page, -1);
-        page++;
-        valid = gtk_tree_model_iter_next(model, &iter);
-    }
-    app->updating_numbers = FALSE;
-}
-
-static gboolean renumber_idle_cb(gpointer user_data) {
-    renumber_png_store((AppWidgets *)user_data);
-    return G_SOURCE_REMOVE;
-}
-
-static void on_png_store_row_inserted(GtkTreeModel *model, GtkTreePath *path,
-                                      GtkTreeIter *iter, gpointer user_data) {
-    (void)model;
-    (void)path;
-    (void)iter;
-    renumber_png_store((AppWidgets *)user_data);
-}
-
-static void on_png_store_row_deleted(GtkTreeModel *model, GtkTreePath *path,
-                                     gpointer user_data) {
-    (void)model;
-    (void)path;
-    renumber_png_store((AppWidgets *)user_data);
-}
-
 static gboolean is_pdf_to_png_mode(AppWidgets *app) {
     return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->rb_pdf_to_png));
 }
 
-static void sync_mode_ui(AppWidgets *app) {
-    gboolean pdf_mode = is_pdf_to_png_mode(app);
-    gtk_widget_set_visible(app->box_pdf_input, pdf_mode);
-    gtk_widget_set_visible(app->box_png_list, !pdf_mode);
-
-    const char *out_text = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
-    if (!out_text || !*out_text) {
-        gtk_entry_set_text(GTK_ENTRY(app->entry_output),
-                           pdf_mode ? "hasil-%02d.png" : "gabungan.pdf");
+static guint store_count(GtkListStore *store) {
+    GtkTreeModel *model = GTK_TREE_MODEL(store);
+    GtkTreeIter iter;
+    guint n = 0;
+    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+    while (valid) {
+        n++;
+        valid = gtk_tree_model_iter_next(model, &iter);
     }
+    return n;
 }
 
-static void on_mode_toggled(GtkToggleButton *btn, gpointer user_data) {
-    (void)btn;
-    sync_mode_ui((AppWidgets *)user_data);
+static void renumber_list(FileListWidget *fl) {
+    if (!fl || !fl->store || fl->updating_numbers) return;
+
+    fl->updating_numbers = TRUE;
+    GtkTreeModel *model = GTK_TREE_MODEL(fl->store);
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+    int idx = 1;
+
+    while (valid) {
+        gtk_list_store_set(fl->store, &iter, COL_INDEX, idx, -1);
+        idx++;
+        valid = gtk_tree_model_iter_next(model, &iter);
+    }
+    fl->updating_numbers = FALSE;
+}
+
+static gboolean renumber_idle_cb(gpointer user_data) {
+    IdleRenumberCtx *ctx = (IdleRenumberCtx *)user_data;
+    if (ctx && ctx->list) {
+        renumber_list(ctx->list);
+    }
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_store_row_changed(GtkTreeModel *model, GtkTreePath *path,
+                                 GtkTreeIter *iter, gpointer user_data) {
+    (void)model;
+    (void)path;
+    (void)iter;
+    renumber_list((FileListWidget *)user_data);
+}
+
+static void on_store_row_deleted(GtkTreeModel *model, GtkTreePath *path,
+                                 gpointer user_data) {
+    (void)model;
+    (void)path;
+    renumber_list((FileListWidget *)user_data);
 }
 
 static gboolean path_already_in_store(GtkListStore *store, const char *path) {
@@ -166,16 +177,16 @@ static gboolean path_already_in_store(GtkListStore *store, const char *path) {
     return FALSE;
 }
 
-static void add_png_path_if_new(AppWidgets *app, const char *path, int *added_count) {
+static void add_file_if_new(FileListWidget *fl, const char *path, int *added_count) {
     if (!path || !g_file_test(path, G_FILE_TEST_EXISTS)) return;
-    if (!has_png_extension(path)) return;
-    if (path_already_in_store(app->png_store, path)) return;
+    if (!has_extension(path, fl->ext_lower)) return;
+    if (path_already_in_store(fl->store, path)) return;
 
     gchar *base = g_path_get_basename(path);
     GtkTreeIter iter;
-    gtk_list_store_append(app->png_store, &iter);
-    gtk_list_store_set(app->png_store, &iter,
-                       COL_PAGE, 0,
+    gtk_list_store_append(fl->store, &iter);
+    gtk_list_store_set(fl->store, &iter,
+                       COL_INDEX, 0,
                        COL_BASENAME, base,
                        COL_FULLPATH, path,
                        -1);
@@ -183,139 +194,69 @@ static void add_png_path_if_new(AppWidgets *app, const char *path, int *added_co
     if (added_count) (*added_count)++;
 }
 
-static void maybe_suggest_merged_pdf_output(AppWidgets *app, const char *first_png_path) {
-    if (!first_png_path) return;
+static void maybe_suggest_output(AppWidgets *app, FileListWidget *fl, const char *first_path) {
+    if (!first_path) return;
     const char *cur_out = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
-    if (!cur_out || !*cur_out || g_str_has_suffix(cur_out, ".png")) {
-        char *dir = g_path_get_dirname(first_png_path);
-        gchar *suggested = g_build_filename(dir, "gabungan.pdf", NULL);
-        gtk_entry_set_text(GTK_ENTRY(app->entry_output), suggested);
+
+    if (fl->target_pdf_mode) {
+        guint total = store_count(fl->store);
+        char *dir = g_path_get_dirname(first_path);
+        gchar *suggested = NULL;
+        if (total == 1) {
+            char *base = g_path_get_basename(first_path);
+            char *dot = strrchr(base, '.');
+            if (dot) *dot = '\0';
+            gchar *pattern = g_strdup_printf("%s-%%02d.png", base);
+            suggested = g_build_filename(dir, pattern, NULL);
+            g_free(pattern);
+            g_free(base);
+        } else {
+            suggested = g_build_filename(dir, "output_png", NULL);
+        }
+        if (!cur_out || !*cur_out || g_str_has_suffix(cur_out, ".pdf")) {
+            gtk_entry_set_text(GTK_ENTRY(app->entry_output), suggested);
+        }
         g_free(suggested);
         g_free(dir);
+    } else {
+        if (!cur_out || !*cur_out || g_str_has_suffix(cur_out, ".png") || strchr(cur_out, '%')) {
+            char *dir = g_path_get_dirname(first_path);
+            gchar *suggested = g_build_filename(dir, "gabungan.pdf", NULL);
+            gtk_entry_set_text(GTK_ENTRY(app->entry_output), suggested);
+            g_free(suggested);
+            g_free(dir);
+        }
     }
 }
 
-static void on_tree_drag_data_received(GtkWidget *widget,
-                                       GdkDragContext *context,
-                                       gint x, gint y,
-                                       GtkSelectionData *data,
-                                       guint info,
-                                       guint time,
-                                       gpointer user_data) {
-    (void)widget;
-    (void)x;
-    (void)y;
-    AppWidgets *app = (AppWidgets *)user_data;
+static void sync_mode_ui(AppWidgets *app) {
+    gboolean pdf_mode = is_pdf_to_png_mode(app);
+    gtk_widget_set_visible(app->pdf_list.container, pdf_mode);
+    gtk_widget_set_visible(app->png_list.container, !pdf_mode);
 
-    if (info == TARGET_URI_LIST) {
-        gchar **uris = gtk_selection_data_get_uris(data);
-        if (!uris) {
-            gtk_drag_finish(context, FALSE, FALSE, time);
-            return;
-        }
-
-        GSList *paths = NULL;
-        for (gchar **u = uris; *u != NULL; u++) {
-            GError *err = NULL;
-            gchar *path = g_filename_from_uri(*u, NULL, &err);
-            if (err) {
-                g_error_free(err);
-                continue;
-            }
-            if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-                GDir *dir = g_dir_open(path, 0, NULL);
-                if (dir) {
-                    const gchar *entry;
-                    while ((entry = g_dir_read_name(dir)) != NULL) {
-                        gchar *full = g_build_filename(path, entry, NULL);
-                        if (has_png_extension(full)) {
-                            paths = g_slist_prepend(paths, full);
-                        } else {
-                            g_free(full);
-                        }
-                    }
-                    g_dir_close(dir);
-                }
-                g_free(path);
-            } else {
-                paths = g_slist_prepend(paths, path);
-            }
-        }
-        g_strfreev(uris);
-
-        paths = g_slist_sort(paths, cmp_gslist_natural);
-
-        app->updating_numbers = TRUE;
-        int added = 0;
-        const char *first_added = NULL;
-        for (GSList *l = paths; l != NULL; l = l->next) {
-            const char *p = (const char *)l->data;
-            int before = added;
-            add_png_path_if_new(app, p, &added);
-            if (added > before && !first_added) {
-                first_added = p;
-            }
-        }
-        app->updating_numbers = FALSE;
-        renumber_png_store(app);
-
-        if (added > 0) {
-            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->rb_png_to_pdf), TRUE);
-            maybe_suggest_merged_pdf_output(app, first_added);
-            g_autofree char *msg = g_strdup_printf("[DND] %d file PNG ditambahkan ke daftar.", added);
-            append_log(GTK_TEXT_VIEW(app->text_log), msg);
-        }
-
-        g_slist_free_full(paths, g_free);
-        gtk_drag_finish(context, added > 0, FALSE, time);
-        return;
+    const char *out_text = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
+    if (!out_text || !*out_text) {
+        gtk_entry_set_text(GTK_ENTRY(app->entry_output),
+                           pdf_mode ? "hasil-%02d.png" : "gabungan.pdf");
     }
-
-    /* TARGET_ROW: reorder internal lewat GtkTreeView, lalu jadwalkan penomoran ulang */
-    g_idle_add(renumber_idle_cb, app);
-    gtk_drag_finish(context, TRUE, FALSE, time);
 }
 
-static void on_browse_pdf(GtkButton *btn, gpointer user_data) {
+static void on_mode_toggled(GtkToggleButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
+    sync_mode_ui((AppWidgets *)user_data);
+}
+
+static void on_list_add_files(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    FileListWidget *fl = (FileListWidget *)user_data;
+    AppWidgets *app = fl->app;
+
+    const char *title = fl->target_pdf_mode
+        ? "Pilih File PDF (Bisa Lebih dari Satu)"
+        : "Pilih File PNG (Bisa Lebih dari Satu)";
 
     GtkWidget *dialog = gtk_file_chooser_dialog_new(
-        "Pilih File PDF",
-        GTK_WINDOW(app->window),
-        GTK_FILE_CHOOSER_ACTION_OPEN,
-        "_Batal", GTK_RESPONSE_CANCEL,
-        "_Pilih", GTK_RESPONSE_ACCEPT,
-        NULL
-    );
-
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "PDF files (*.pdf)");
-    gtk_file_filter_add_pattern(filter, "*.pdf");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
-
-    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        gtk_entry_set_text(GTK_ENTRY(app->entry_pdf_input), filename);
-
-        char *dot = strrchr(filename, '.');
-        GString *out = g_string_new(NULL);
-        if (dot) g_string_append_len(out, filename, (gssize)(dot - filename));
-        else g_string_append(out, filename);
-        g_string_append(out, "-%02d.png");
-        gtk_entry_set_text(GTK_ENTRY(app->entry_output), out->str);
-        g_string_free(out, TRUE);
-        g_free(filename);
-    }
-    gtk_widget_destroy(dialog);
-}
-
-static void on_add_pngs(GtkButton *btn, gpointer user_data) {
-    (void)btn;
-    AppWidgets *app = user_data;
-
-    GtkWidget *dialog = gtk_file_chooser_dialog_new(
-        "Pilih File PNG (Bisa Lebih dari Satu)",
+        title,
         GTK_WINDOW(app->window),
         GTK_FILE_CHOOSER_ACTION_OPEN,
         "_Batal", GTK_RESPONSE_CANCEL,
@@ -325,43 +266,49 @@ static void on_add_pngs(GtkButton *btn, gpointer user_data) {
     gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(dialog), TRUE);
 
     GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "PNG files (*.png)");
-    gtk_file_filter_add_pattern(filter, "*.png");
+    if (fl->target_pdf_mode) {
+        gtk_file_filter_set_name(filter, "PDF files (*.pdf)");
+        gtk_file_filter_add_pattern(filter, "*.pdf");
+    } else {
+        gtk_file_filter_set_name(filter, "PNG files (*.png)");
+        gtk_file_filter_add_pattern(filter, "*.png");
+    }
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
         files = g_slist_sort(files, cmp_gslist_natural);
 
-        app->updating_numbers = TRUE;
+        fl->updating_numbers = TRUE;
         int added = 0;
         for (GSList *l = files; l != NULL; l = l->next) {
-            add_png_path_if_new(app, (const char *)l->data, &added);
+            add_file_if_new(fl, (const char *)l->data, &added);
         }
-        app->updating_numbers = FALSE;
-        renumber_png_store(app);
+        fl->updating_numbers = FALSE;
+        renumber_list(fl);
 
         if (files) {
-            maybe_suggest_merged_pdf_output(app, (const char *)files->data);
+            maybe_suggest_output(app, fl, (const char *)files->data);
         }
 
         g_slist_free_full(files, g_free);
 
-        g_autofree char *msg = g_strdup_printf("[INFO] %d file PNG ditambahkan ke daftar.", added);
+        g_autofree char *msg = g_strdup_printf("[INFO] %d file %s ditambahkan ke daftar.",
+                                              added, fl->target_pdf_mode ? "PDF" : "PNG");
         append_log(GTK_TEXT_VIEW(app->text_log), msg);
     }
     gtk_widget_destroy(dialog);
 }
 
-static void on_move_png_up(GtkButton *btn, gpointer user_data) {
+static void on_list_move_up(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_png));
-    GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
+    FileListWidget *fl = (FileListWidget *)user_data;
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(fl->tree));
+    GtkTreeModel *model = GTK_TREE_MODEL(fl->store);
     GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
     if (!rows) return;
 
-    app->updating_numbers = TRUE;
+    fl->updating_numbers = TRUE;
     GList *new_sels = NULL;
 
     for (GList *l = rows; l != NULL; l = l->next) {
@@ -373,7 +320,7 @@ static void on_move_png_up(GtkButton *btn, gpointer user_data) {
         if (gtk_tree_path_prev(prev_path)) {
             GtkTreeIter prev_iter;
             if (gtk_tree_model_get_iter(model, &prev_iter, prev_path)) {
-                gtk_list_store_move_before(app->png_store, &iter, &prev_iter);
+                gtk_list_store_move_before(fl->store, &iter, &prev_iter);
                 new_sels = g_list_append(new_sels, prev_path);
                 continue;
             }
@@ -387,22 +334,22 @@ static void on_move_png_up(GtkButton *btn, gpointer user_data) {
         gtk_tree_selection_select_path(sel, (GtkTreePath *)l->data);
     }
 
-    app->updating_numbers = FALSE;
-    renumber_png_store(app);
+    fl->updating_numbers = FALSE;
+    renumber_list(fl);
 
     g_list_free_full(new_sels, (GDestroyNotify)gtk_tree_path_free);
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
 }
 
-static void on_move_png_down(GtkButton *btn, gpointer user_data) {
+static void on_list_move_down(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_png));
-    GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
+    FileListWidget *fl = (FileListWidget *)user_data;
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(fl->tree));
+    GtkTreeModel *model = GTK_TREE_MODEL(fl->store);
     GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
     if (!rows) return;
 
-    app->updating_numbers = TRUE;
+    fl->updating_numbers = TRUE;
     GList *rev = g_list_reverse(g_list_copy(rows));
     GList *new_sels = NULL;
 
@@ -413,7 +360,7 @@ static void on_move_png_down(GtkButton *btn, gpointer user_data) {
 
         GtkTreeIter next_iter = iter;
         if (gtk_tree_model_iter_next(model, &next_iter)) {
-            gtk_list_store_move_after(app->png_store, &iter, &next_iter);
+            gtk_list_store_move_after(fl->store, &iter, &next_iter);
             GtkTreePath *next_path = gtk_tree_path_copy(path);
             gtk_tree_path_next(next_path);
             new_sels = g_list_append(new_sels, next_path);
@@ -427,19 +374,19 @@ static void on_move_png_down(GtkButton *btn, gpointer user_data) {
         gtk_tree_selection_select_path(sel, (GtkTreePath *)l->data);
     }
 
-    app->updating_numbers = FALSE;
-    renumber_png_store(app);
+    fl->updating_numbers = FALSE;
+    renumber_list(fl);
 
     g_list_free_full(new_sels, (GDestroyNotify)gtk_tree_path_free);
     g_list_free(rev);
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
 }
 
-static void on_remove_selected_png(GtkButton *btn, gpointer user_data) {
+static void on_list_remove_selected(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_png));
-    GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
+    FileListWidget *fl = (FileListWidget *)user_data;
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(fl->tree));
+    GtkTreeModel *model = GTK_TREE_MODEL(fl->store);
     GList *rows = gtk_tree_selection_get_selected_rows(sel, &model);
     if (!rows) return;
 
@@ -449,38 +396,38 @@ static void on_remove_selected_png(GtkButton *btn, gpointer user_data) {
         refs = g_list_append(refs, ref);
     }
 
-    app->updating_numbers = TRUE;
+    fl->updating_numbers = TRUE;
     for (GList *l = refs; l != NULL; l = l->next) {
         GtkTreeRowReference *ref = (GtkTreeRowReference *)l->data;
         GtkTreePath *path = gtk_tree_row_reference_get_path(ref);
         if (path) {
             GtkTreeIter iter;
             if (gtk_tree_model_get_iter(model, &iter, path)) {
-                gtk_list_store_remove(app->png_store, &iter);
+                gtk_list_store_remove(fl->store, &iter);
             }
             gtk_tree_path_free(path);
         }
         gtk_tree_row_reference_free(ref);
     }
-    app->updating_numbers = FALSE;
-    renumber_png_store(app);
+    fl->updating_numbers = FALSE;
+    renumber_list(fl);
 
     g_list_free(refs);
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
-    append_log(GTK_TEXT_VIEW(app->text_log), "[INFO] Item PNG terpilih dihapus dari daftar.");
+    append_log(GTK_TEXT_VIEW(fl->app->text_log), "[INFO] Item terpilih dihapus dari daftar.");
 }
 
-static void on_clear_png_list(GtkButton *btn, gpointer user_data) {
+static void on_list_clear(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
-    gtk_list_store_clear(app->png_store);
-    append_log(GTK_TEXT_VIEW(app->text_log), "[INFO] Daftar PNG dikosongkan.");
+    FileListWidget *fl = (FileListWidget *)user_data;
+    gtk_list_store_clear(fl->store);
+    append_log(GTK_TEXT_VIEW(fl->app->text_log), "[INFO] Daftar dikosongkan.");
 }
 
-static void on_sort_png_list(GtkButton *btn, gpointer user_data) {
+static void on_list_sort(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
-    GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
+    FileListWidget *fl = (FileListWidget *)user_data;
+    GtkTreeModel *model = GTK_TREE_MODEL(fl->store);
     GtkTreeIter iter;
 
     GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
@@ -509,46 +456,225 @@ static void on_sort_png_list(GtkButton *btn, gpointer user_data) {
         }
     }
 
-    app->updating_numbers = TRUE;
-    gtk_list_store_clear(app->png_store);
+    fl->updating_numbers = TRUE;
+    gtk_list_store_clear(fl->store);
     for (guint i = 0; i < items->len; i++) {
         const char *path = g_ptr_array_index(items, i);
         gchar *base = g_path_get_basename(path);
         GtkTreeIter new_iter;
-        gtk_list_store_append(app->png_store, &new_iter);
-        gtk_list_store_set(app->png_store, &new_iter,
-                           COL_PAGE, (int)(i + 1),
+        gtk_list_store_append(fl->store, &new_iter);
+        gtk_list_store_set(fl->store, &new_iter,
+                           COL_INDEX, (int)(i + 1),
                            COL_BASENAME, base,
                            COL_FULLPATH, path,
                            -1);
         g_free(base);
     }
-    app->updating_numbers = FALSE;
+    fl->updating_numbers = FALSE;
 
     g_ptr_array_free(items, TRUE);
-    append_log(GTK_TEXT_VIEW(app->text_log), "[INFO] Daftar PNG diurutkan secara alami.");
+    append_log(GTK_TEXT_VIEW(fl->app->text_log), "[INFO] Daftar diurutkan secara alami.");
+}
+
+static void on_list_drag_data_received(GtkWidget *widget,
+                                       GdkDragContext *context,
+                                       gint x, gint y,
+                                       GtkSelectionData *data,
+                                       guint info,
+                                       guint time,
+                                       gpointer user_data) {
+    (void)widget;
+    (void)x;
+    (void)y;
+    FileListWidget *fl = (FileListWidget *)user_data;
+    AppWidgets *app = fl->app;
+
+    if (info == TARGET_URI_LIST) {
+        gchar **uris = gtk_selection_data_get_uris(data);
+        if (!uris) {
+            gtk_drag_finish(context, FALSE, FALSE, time);
+            return;
+        }
+
+        GSList *paths = NULL;
+        for (gchar **u = uris; *u != NULL; u++) {
+            GError *err = NULL;
+            gchar *path = g_filename_from_uri(*u, NULL, &err);
+            if (err) {
+                g_error_free(err);
+                continue;
+            }
+            if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+                GDir *dir = g_dir_open(path, 0, NULL);
+                if (dir) {
+                    const gchar *entry;
+                    while ((entry = g_dir_read_name(dir)) != NULL) {
+                        gchar *full = g_build_filename(path, entry, NULL);
+                        if (has_extension(full, fl->ext_lower)) {
+                            paths = g_slist_prepend(paths, full);
+                        } else {
+                            g_free(full);
+                        }
+                    }
+                    g_dir_close(dir);
+                }
+                g_free(path);
+            } else {
+                paths = g_slist_prepend(paths, path);
+            }
+        }
+        g_strfreev(uris);
+
+        paths = g_slist_sort(paths, cmp_gslist_natural);
+
+        fl->updating_numbers = TRUE;
+        int added = 0;
+        const char *first_added = NULL;
+        for (GSList *l = paths; l != NULL; l = l->next) {
+            const char *p = (const char *)l->data;
+            int before = added;
+            add_file_if_new(fl, p, &added);
+            if (added > before && !first_added) {
+                first_added = p;
+            }
+        }
+        fl->updating_numbers = FALSE;
+        renumber_list(fl);
+
+        if (added > 0) {
+            if (fl->switch_to_mode_on_drop) {
+                gtk_toggle_button_set_active(
+                    GTK_TOGGLE_BUTTON(fl->target_pdf_mode ? app->rb_pdf_to_png : app->rb_png_to_pdf),
+                    TRUE
+                );
+            }
+            maybe_suggest_output(app, fl, first_added);
+            g_autofree char *msg = g_strdup_printf("[DND] %d file %s ditambahkan ke daftar.",
+                                                  added, fl->target_pdf_mode ? "PDF" : "PNG");
+            append_log(GTK_TEXT_VIEW(app->text_log), msg);
+        }
+
+        g_slist_free_full(paths, g_free);
+        gtk_drag_finish(context, added > 0, FALSE, time);
+        return;
+    }
+
+    IdleRenumberCtx *ctx = g_new0(IdleRenumberCtx, 1);
+    ctx->list = fl;
+    g_idle_add(renumber_idle_cb, ctx);
+    gtk_drag_finish(context, TRUE, FALSE, time);
+}
+
+static void init_file_list_widget(FileListWidget *fl,
+                                  AppWidgets *app,
+                                  const char *label_text,
+                                  const char *add_btn_label,
+                                  const char *ext_lower,
+                                  gboolean target_pdf_mode) {
+    fl->app = app;
+    fl->ext_lower = ext_lower;
+    fl->target_pdf_mode = target_pdf_mode;
+    fl->switch_to_mode_on_drop = TRUE;
+    fl->updating_numbers = FALSE;
+
+    fl->container = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+
+    GtkWidget *lbl = gtk_label_new(label_text);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(fl->container), lbl, FALSE, FALSE, 0);
+
+    fl->store = gtk_list_store_new(NUM_COLS, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING);
+    g_signal_connect(fl->store, "row-inserted", G_CALLBACK(on_store_row_changed), fl);
+    g_signal_connect(fl->store, "row-deleted", G_CALLBACK(on_store_row_deleted), fl);
+
+    fl->tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(fl->store));
+    gtk_tree_view_set_reorderable(GTK_TREE_VIEW(fl->tree), TRUE);
+
+    GtkTargetEntry drop_targets[2] = {
+        { "GTK_TREE_MODEL_ROW", GTK_TARGET_SAME_WIDGET, TARGET_ROW },
+        { "text/uri-list", 0, TARGET_URI_LIST }
+    };
+    gtk_drag_dest_set(fl->tree,
+                      GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT,
+                      drop_targets,
+                      G_N_ELEMENTS(drop_targets),
+                      GDK_ACTION_COPY | GDK_ACTION_MOVE);
+    g_signal_connect(fl->tree, "drag-data-received",
+                     G_CALLBACK(on_list_drag_data_received), fl);
+
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(fl->tree));
+    gtk_tree_selection_set_mode(sel, GTK_SELECTION_MULTIPLE);
+
+    GtkCellRenderer *r_idx = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *col_idx = gtk_tree_view_column_new_with_attributes("#", r_idx, "text", COL_INDEX, NULL);
+    gtk_tree_view_column_set_min_width(col_idx, 48);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(fl->tree), col_idx);
+
+    GtkCellRenderer *r_base = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *col_base = gtk_tree_view_column_new_with_attributes("File", r_base, "text", COL_BASENAME, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(fl->tree), col_base);
+
+    GtkCellRenderer *r_path = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *col_path = gtk_tree_view_column_new_with_attributes("Path Lengkap", r_path, "text", COL_FULLPATH, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(fl->tree), col_path);
+
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_container_add(GTK_CONTAINER(scroll), fl->tree);
+
+    GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *btn_add = gtk_button_new_with_label(add_btn_label);
+    GtkWidget *btn_up = gtk_button_new_with_label("Naik");
+    GtkWidget *btn_down = gtk_button_new_with_label("Turun");
+    GtkWidget *btn_sort = gtk_button_new_with_label("Urutkan Nama");
+    GtkWidget *btn_del = gtk_button_new_with_label("Hapus Terpilih");
+    GtkWidget *btn_clear = gtk_button_new_with_label("Kosongkan Daftar");
+
+    g_signal_connect(btn_add, "clicked", G_CALLBACK(on_list_add_files), fl);
+    g_signal_connect(btn_up, "clicked", G_CALLBACK(on_list_move_up), fl);
+    g_signal_connect(btn_down, "clicked", G_CALLBACK(on_list_move_down), fl);
+    g_signal_connect(btn_sort, "clicked", G_CALLBACK(on_list_sort), fl);
+    g_signal_connect(btn_del, "clicked", G_CALLBACK(on_list_remove_selected), fl);
+    g_signal_connect(btn_clear, "clicked", G_CALLBACK(on_list_clear), fl);
+
+    gtk_box_pack_start(GTK_BOX(btns), btn_add, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), btn_up, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), btn_down, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), btn_sort, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), btn_del, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), btn_clear, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(fl->container), btns, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fl->container), scroll, TRUE, TRUE, 0);
 }
 
 static void on_browse_output(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
+    AppWidgets *app = (AppWidgets *)user_data;
     gboolean pdf_mode = is_pdf_to_png_mode(app);
+    guint pdf_total = store_count(app->pdf_list.store);
+
+    GtkFileChooserAction action = (pdf_mode && pdf_total > 1)
+        ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER
+        : GTK_FILE_CHOOSER_ACTION_SAVE;
 
     GtkWidget *dialog = gtk_file_chooser_dialog_new(
-        "Simpan File Output",
+        (action == GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER) ? "Pilih Folder Output PNG" : "Simpan File Output",
         GTK_WINDOW(app->window),
-        GTK_FILE_CHOOSER_ACTION_SAVE,
+        action,
         "_Batal", GTK_RESPONSE_CANCEL,
-        "_Simpan", GTK_RESPONSE_ACCEPT,
+        "_Pilih", GTK_RESPONSE_ACCEPT,
         NULL
     );
-    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
 
-    const char *current = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
-    gtk_file_chooser_set_current_name(
-        GTK_FILE_CHOOSER(dialog),
-        (current && *current) ? g_path_get_basename(current) : (pdf_mode ? "hasil-%02d.png" : "gabungan.pdf")
-    );
+    if (action == GTK_FILE_CHOOSER_ACTION_SAVE) {
+        gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
+        const char *current = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
+        gtk_file_chooser_set_current_name(
+            GTK_FILE_CHOOSER(dialog),
+            (current && *current) ? g_path_get_basename(current) : (pdf_mode ? "hasil-%02d.png" : "gabungan.pdf")
+        );
+    }
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
@@ -666,13 +792,38 @@ static int run_magick_process(const GPtrArray *argv_arr, char *err_buf, size_t e
 #endif
 }
 
+static gchar *build_batch_png_output_path(const char *out_entry, const char *pdf_path) {
+    char *base = g_path_get_basename(pdf_path);
+    char *dot = strrchr(base, '.');
+    if (dot) *dot = '\0';
+
+    gchar *result = NULL;
+    if (g_file_test(out_entry, G_FILE_TEST_IS_DIR)) {
+        gchar *pattern = g_strdup_printf("%s-%%02d.png", base);
+        result = g_build_filename(out_entry, pattern, NULL);
+        g_free(pattern);
+    } else {
+        char *dir = g_path_get_dirname(out_entry);
+        char *out_base = g_path_get_basename(out_entry);
+        gchar *pattern = strchr(out_base, '%')
+            ? g_strdup_printf("%s-%s", base, out_base)
+            : g_strdup_printf("%s-%%02d.png", base);
+        result = g_build_filename(dir, pattern, NULL);
+        g_free(pattern);
+        g_free(out_base);
+        g_free(dir);
+    }
+    g_free(base);
+    return result;
+}
+
 static void on_convert(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    AppWidgets *app = user_data;
+    AppWidgets *app = (AppWidgets *)user_data;
 
     const char *out_path = gtk_entry_get_text(GTK_ENTRY(app->entry_output));
     if (!out_path || !*out_path) {
-        append_log(GTK_TEXT_VIEW(app->text_log), "[ERR] File output wajib diisi.");
+        append_log(GTK_TEXT_VIEW(app->text_log), "[ERR] Output wajib diisi.");
         return;
     }
 
@@ -684,54 +835,101 @@ static void on_convert(GtkButton *btn, gpointer user_data) {
     g_snprintf(density_str, sizeof(density_str), "%d", density);
     g_snprintf(quality_str, sizeof(quality_str), "%d", quality);
 
-    GPtrArray *argv_arr = g_ptr_array_new();
-    g_ptr_array_add(argv_arr, "magick");
-    GPtrArray *owned_paths = g_ptr_array_new_with_free_func(g_free);
-
     if (pdf_mode) {
-        const char *in_pdf = gtk_entry_get_text(GTK_ENTRY(app->entry_pdf_input));
-        if (!in_pdf || !*in_pdf) {
-            append_log(GTK_TEXT_VIEW(app->text_log), "[ERR] File input PDF wajib dipilih.");
-            g_ptr_array_free(owned_paths, TRUE);
-            g_ptr_array_free(argv_arr, TRUE);
-            return;
-        }
-        g_ptr_array_add(argv_arr, "-density");
-        g_ptr_array_add(argv_arr, density_str);
-        g_ptr_array_add(argv_arr, (gpointer)in_pdf);
-        g_ptr_array_add(argv_arr, "-quality");
-        g_ptr_array_add(argv_arr, quality_str);
-        g_ptr_array_add(argv_arr, (gpointer)out_path);
-        g_ptr_array_add(argv_arr, NULL);
-    } else {
-        GtkTreeModel *model = GTK_TREE_MODEL(app->png_store);
+        GtkTreeModel *model = GTK_TREE_MODEL(app->pdf_list.store);
         GtkTreeIter iter;
         gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
         if (!valid) {
-            append_log(GTK_TEXT_VIEW(app->text_log), "[ERR] Daftar PNG masih kosong.");
-            g_ptr_array_free(owned_paths, TRUE);
-            g_ptr_array_free(argv_arr, TRUE);
+            append_log(GTK_TEXT_VIEW(app->text_log), "[ERR] Daftar PDF masih kosong.");
             return;
         }
 
-        g_ptr_array_add(argv_arr, "-density");
-        g_ptr_array_add(argv_arr, density_str);
+        guint total = store_count(app->pdf_list.store);
+        int ok_count = 0, fail_count = 0;
 
         while (valid) {
-            gchar *path = NULL;
-            gtk_tree_model_get(model, &iter, COL_FULLPATH, &path, -1);
-            if (path) {
-                g_ptr_array_add(owned_paths, path);
-                g_ptr_array_add(argv_arr, path);
+            gchar *pdf_path = NULL;
+            gtk_tree_model_get(model, &iter, COL_FULLPATH, &pdf_path, -1);
+            if (pdf_path) {
+                gchar *target_png = (total == 1 && !g_file_test(out_path, G_FILE_TEST_IS_DIR))
+                    ? g_strdup(out_path)
+                    : build_batch_png_output_path(out_path, pdf_path);
+
+                if (g_file_test(out_path, G_FILE_TEST_IS_DIR)) {
+                    g_mkdir_with_parents(out_path, 0755);
+                } else {
+                    char *parent = g_path_get_dirname(target_png);
+                    g_mkdir_with_parents(parent, 0755);
+                    g_free(parent);
+                }
+
+                GPtrArray *argv_arr = g_ptr_array_new();
+                g_ptr_array_add(argv_arr, "magick");
+                g_ptr_array_add(argv_arr, "-density");
+                g_ptr_array_add(argv_arr, density_str);
+                g_ptr_array_add(argv_arr, pdf_path);
+                g_ptr_array_add(argv_arr, "-quality");
+                g_ptr_array_add(argv_arr, quality_str);
+                g_ptr_array_add(argv_arr, target_png);
+                g_ptr_array_add(argv_arr, NULL);
+
+                g_autofree char *preview = g_strdup_printf(
+                    "Menjalankan: magick -density %s \"%s\" -quality %s \"%s\"",
+                    density_str, pdf_path, quality_str, target_png
+                );
+                append_log(GTK_TEXT_VIEW(app->text_log), preview);
+
+                char out_buf[4096] = {0};
+                int rc = run_magick_process(argv_arr, out_buf, sizeof(out_buf));
+                if (out_buf[0] != '\0') append_log(GTK_TEXT_VIEW(app->text_log), out_buf);
+
+                if (rc == 0) ok_count++;
+                else fail_count++;
+
+                g_ptr_array_free(argv_arr, TRUE);
+                g_free(target_png);
+                g_free(pdf_path);
             }
             valid = gtk_tree_model_iter_next(model, &iter);
         }
 
-        g_ptr_array_add(argv_arr, "-quality");
-        g_ptr_array_add(argv_arr, quality_str);
-        g_ptr_array_add(argv_arr, (gpointer)out_path);
-        g_ptr_array_add(argv_arr, NULL);
+        g_autofree char *summary = g_strdup_printf(
+            "[DONE] PDF ke PNG: %d berhasil, %d gagal.", ok_count, fail_count
+        );
+        append_log(GTK_TEXT_VIEW(app->text_log), summary);
+        return;
     }
+
+    /* Mode PNG ke PDF (multi-file) */
+    GtkTreeModel *model = GTK_TREE_MODEL(app->png_list.store);
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+    if (!valid) {
+        append_log(GTK_TEXT_VIEW(app->text_log), "[ERR] Daftar PNG masih kosong.");
+        return;
+    }
+
+    GPtrArray *argv_arr = g_ptr_array_new();
+    GPtrArray *owned_paths = g_ptr_array_new_with_free_func(g_free);
+
+    g_ptr_array_add(argv_arr, "magick");
+    g_ptr_array_add(argv_arr, "-density");
+    g_ptr_array_add(argv_arr, density_str);
+
+    while (valid) {
+        gchar *path = NULL;
+        gtk_tree_model_get(model, &iter, COL_FULLPATH, &path, -1);
+        if (path) {
+            g_ptr_array_add(owned_paths, path);
+            g_ptr_array_add(argv_arr, path);
+        }
+        valid = gtk_tree_model_iter_next(model, &iter);
+    }
+
+    g_ptr_array_add(argv_arr, "-quality");
+    g_ptr_array_add(argv_arr, quality_str);
+    g_ptr_array_add(argv_arr, (gpointer)out_path);
+    g_ptr_array_add(argv_arr, NULL);
 
     GString *preview = g_string_new("Menjalankan: magick");
     for (guint i = 1; i < argv_arr->len - 1; i++) {
@@ -744,10 +942,8 @@ static void on_convert(GtkButton *btn, gpointer user_data) {
     int rc = run_magick_process(argv_arr, out_buf, sizeof(out_buf));
     if (out_buf[0] != '\0') append_log(GTK_TEXT_VIEW(app->text_log), out_buf);
 
-    if (rc == 0) {
-        append_log(GTK_TEXT_VIEW(app->text_log),
-                   pdf_mode ? "[OK] Konversi PDF ke PNG selesai." : "[OK] Gabungan PNG ke PDF selesai.");
-    } else {
+    if (rc == 0) append_log(GTK_TEXT_VIEW(app->text_log), "[OK] Gabungan PNG ke PDF selesai.");
+    else {
         g_autofree char *msg = g_strdup_printf("[ERR] Konversi gagal (kode %d).", rc);
         append_log(GTK_TEXT_VIEW(app->text_log), msg);
     }
@@ -761,8 +957,8 @@ int main(int argc, char *argv[]) {
 
     AppWidgets app = {0};
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(app.window), "Magick GUI (PDF <-> Multi-PNG)");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 780, 560);
+    gtk_window_set_title(GTK_WINDOW(app.window), "Magick GUI (Batch PDF <-> Multi-PNG)");
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 800, 600);
     gtk_container_set_border_width(GTK_CONTAINER(app.window), 12);
     g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
@@ -771,7 +967,7 @@ int main(int argc, char *argv[]) {
 
     /* Mode radio */
     GtkWidget *mode_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    app.rb_pdf_to_png = gtk_radio_button_new_with_label(NULL, "PDF ke PNG");
+    app.rb_pdf_to_png = gtk_radio_button_new_with_label(NULL, "PDF ke PNG (Multi-file)");
     app.rb_png_to_pdf = gtk_radio_button_new_with_label_from_widget(
         GTK_RADIO_BUTTON(app.rb_pdf_to_png), "PNG ke PDF (Multi-file)"
     );
@@ -780,87 +976,22 @@ int main(int argc, char *argv[]) {
     gtk_box_pack_start(GTK_BOX(mode_box), app.rb_png_to_pdf, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), mode_box, FALSE, FALSE, 0);
 
-    /* Input PDF */
-    app.box_pdf_input = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    app.entry_pdf_input = gtk_entry_new();
-    GtkWidget *btn_pdf = gtk_button_new_with_label("Pilih PDF...");
-    g_signal_connect(btn_pdf, "clicked", G_CALLBACK(on_browse_pdf), &app);
-    gtk_box_pack_start(GTK_BOX(app.box_pdf_input), gtk_label_new("Input PDF:"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(app.box_pdf_input), app.entry_pdf_input, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(app.box_pdf_input), btn_pdf, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(root), app.box_pdf_input, FALSE, FALSE, 0);
+    /* Daftar PDF (drag-and-drop & multi-file) */
+    init_file_list_widget(&app.pdf_list, &app,
+                          "Daftar Input PDF (Drag & Drop file/folder PDF atau ubah urutan):",
+                          "Tambah PDF...", ".pdf", TRUE);
+    gtk_box_pack_start(GTK_BOX(root), app.pdf_list.container, TRUE, TRUE, 0);
 
-    /* Daftar Multi-PNG */
-    app.box_png_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    app.png_store = gtk_list_store_new(NUM_COLS, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING);
-    g_signal_connect(app.png_store, "row-inserted", G_CALLBACK(on_png_store_row_inserted), &app);
-    g_signal_connect(app.png_store, "row-deleted", G_CALLBACK(on_png_store_row_deleted), &app);
-
-    app.tree_png = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app.png_store));
-    gtk_tree_view_set_reorderable(GTK_TREE_VIEW(app.tree_png), TRUE);
-
-    GtkTargetEntry drop_targets[2] = {
-        { "GTK_TREE_MODEL_ROW", GTK_TARGET_SAME_WIDGET, TARGET_ROW },
-        { "text/uri-list", 0, TARGET_URI_LIST }
-    };
-    gtk_drag_dest_set(app.tree_png,
-                      GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT,
-                      drop_targets,
-                      G_N_ELEMENTS(drop_targets),
-                      GDK_ACTION_COPY | GDK_ACTION_MOVE);
-    g_signal_connect(app.tree_png, "drag-data-received",
-                     G_CALLBACK(on_tree_drag_data_received), &app);
-
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.tree_png));
-    gtk_tree_selection_set_mode(sel, GTK_SELECTION_MULTIPLE);
-
-    GtkCellRenderer *r_page = gtk_cell_renderer_text_new();
-    GtkTreeViewColumn *col_page = gtk_tree_view_column_new_with_attributes("#", r_page, "text", COL_PAGE, NULL);
-    gtk_tree_view_column_set_min_width(col_page, 48);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(app.tree_png), col_page);
-
-    GtkCellRenderer *r_base = gtk_cell_renderer_text_new();
-    GtkTreeViewColumn *col_base = gtk_tree_view_column_new_with_attributes("File", r_base, "text", COL_BASENAME, NULL);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(app.tree_png), col_base);
-
-    GtkCellRenderer *r_path = gtk_cell_renderer_text_new();
-    GtkTreeViewColumn *col_path = gtk_tree_view_column_new_with_attributes("Path Lengkap", r_path, "text", COL_FULLPATH, NULL);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(app.tree_png), col_path);
-
-    GtkWidget *png_scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_vexpand(png_scroll, TRUE);
-    gtk_container_add(GTK_CONTAINER(png_scroll), app.tree_png);
-
-    GtkWidget *png_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *btn_add = gtk_button_new_with_label("Tambah PNG...");
-    GtkWidget *btn_up = gtk_button_new_with_label("Naik");
-    GtkWidget *btn_down = gtk_button_new_with_label("Turun");
-    GtkWidget *btn_sort = gtk_button_new_with_label("Urutkan Nama");
-    GtkWidget *btn_del = gtk_button_new_with_label("Hapus Terpilih");
-    GtkWidget *btn_clear = gtk_button_new_with_label("Kosongkan Daftar");
-
-    g_signal_connect(btn_add, "clicked", G_CALLBACK(on_add_pngs), &app);
-    g_signal_connect(btn_up, "clicked", G_CALLBACK(on_move_png_up), &app);
-    g_signal_connect(btn_down, "clicked", G_CALLBACK(on_move_png_down), &app);
-    g_signal_connect(btn_sort, "clicked", G_CALLBACK(on_sort_png_list), &app);
-    g_signal_connect(btn_del, "clicked", G_CALLBACK(on_remove_selected_png), &app);
-    g_signal_connect(btn_clear, "clicked", G_CALLBACK(on_clear_png_list), &app);
-
-    gtk_box_pack_start(GTK_BOX(png_btns), btn_add, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(png_btns), btn_up, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(png_btns), btn_down, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(png_btns), btn_sort, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(png_btns), btn_del, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(png_btns), btn_clear, FALSE, FALSE, 0);
-
-    gtk_box_pack_start(GTK_BOX(app.box_png_list), png_btns, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(app.box_png_list), png_scroll, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(root), app.box_png_list, TRUE, TRUE, 0);
+    /* Daftar PNG (drag-and-drop & multi-file) */
+    init_file_list_widget(&app.png_list, &app,
+                          "Daftar Input PNG (Drag & Drop file/folder PNG atau ubah urutan):",
+                          "Tambah PNG...", ".png", FALSE);
+    gtk_box_pack_start(GTK_BOX(root), app.png_list.container, TRUE, TRUE, 0);
 
     /* Output */
     GtkWidget *out_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     app.entry_output = gtk_entry_new();
-    GtkWidget *btn_out = gtk_button_new_with_label("Simpan Output...");
+    GtkWidget *btn_out = gtk_button_new_with_label("Pilih Output...");
     g_signal_connect(btn_out, "clicked", G_CALLBACK(on_browse_output), &app);
     gtk_box_pack_start(GTK_BOX(out_box), gtk_label_new("Output:"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(out_box), app.entry_output, TRUE, TRUE, 0);
